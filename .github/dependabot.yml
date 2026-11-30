@@ -1,0 +1,13 @@
+# Free GitHub-native coverage; version changes remain reviewed bot PRs.
+# This Python project is not part of the daily JavaScript ncu update set.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      python-minor-patch:
+        update-types: [minor, patch]
