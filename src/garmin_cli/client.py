@@ -88,11 +88,12 @@ def get_activity_hr_zones(garmin: Garmin, activity_id: str):
 
 
 def get_activity_details(garmin: Garmin, activity_id: str, max_chart_size: int = 10000):
-    return raw_get(
-        garmin,
-        f"activity-service/activity/{activity_id}/details",
-        {"maxChartSize": max_chart_size, "maxPolylineSize": 0, "maxHeatMapSize": 2000},
-    )
+    """Return every timestamped FIT observation, without chart decimation.
+
+    ``max_chart_size`` is retained for caller compatibility but intentionally
+    ignored: sampling would distort power coverage and continuous intervals.
+    """
+    return garmin.activity_fit_fragments(activity_id)["details"]
 
 
 def get_activity_weather(garmin: Garmin, activity_id: str):

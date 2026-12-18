@@ -62,13 +62,47 @@ chart payloads. There is no claim of universal MCP endpoint or response parity.
 ### Staging compatibility
 
 `stage` preserves the `activities: [{listItem, detail, splits, hrZones}]` envelope
-consumed by AlphaRunner. Unsupported legacy `/splits` and `/hrTimeInZones`
-requests are replaced by downloading the original activity ZIP/FIT and decoding
-laps and HR zones with `fitdecode >=0.11,<0.12`. Each PersonalClient caches decoded
-fragments under an RLock, so the two concurrent stage consumers download/decode
-once per activity. Native/developer power attribution is retained by the decoder;
-missing fields are not fabricated. Activity `details` works in live Personal API
-verification but is not part of the retrieved published Swagger contract.
+consumed by AlphaRunner. Unsupported legacy `/splits`, `/hrTimeInZones`, and
+`/details` requests are replaced by downloading the authenticated, ID-specific
+original activity ZIP/FIT and decoding it with `fitdecode >=0.11,<0.12`.
+Each PersonalClient caches decoded fragments under an RLock, so details, splits,
+and HR zones share one download/decode per activity. Stage's envelope is unchanged.
+
+`activities details` returns `{activityId, metricDescriptors, activityDetailMetrics}`.
+Each sample's `metrics` array is indexed by descriptor `metricsIndex` (never assume
+a fixed index). This minimal FIT-backed schema includes `directTimestamp` (UTC
+Unix milliseconds) and native FIT record `power` as `directPower` (watts), when
+present. Developer watt fields use a separate `connectIQDeveloperField-*` key,
+`developerDataIndex`, `developerFieldNumber`, original `fieldName`, and canonical
+hyphenated `applicationId` when available. Developer names/native-field hints can
+never alias native power. Only explicit W/watt/watts units are accepted for
+developer power; FIT field-description scale/offset is applied because fitdecode
+0.11 leaves developer values unscaled. Unknown applications remain unknown.
+Repeated developer declarations must preserve the application's identity per
+index and all field-description metadata per index/field number; conflicting
+redeclarations (including removing an application ID) are rejected. Identical
+repeated declarations are allowed.
+
+Missing power stays null in existing columns, or has no descriptor if entirely
+absent. Records without valid UTC timestamps are omitted, not assigned invented
+ticks. No-record FIT files return empty descriptors/samples, even if laps contain
+power. Within the bounds below, all timestamped records are retained in FIT order,
+including gaps and duplicate times; nothing is interpolated, sorted, or decimated.
+The Python helper's `max_chart_size` argument is retained but ignored intentionally.
+Details are limited to 200,000 timestamped records, 64 actual native/developer
+columns (including timestamps and only observed finite power), and 2,000,000
+record-by-column cells. Limits are checked incrementally, accounting for late
+columns expanding earlier rows, before allocating the dense output. Excess is
+rejected with `ValueError('Invalid activity FIT archive')`, never truncated.
+Existing archive byte/member limits and sanitized errors still apply;
+parser/auth failures are not converted into successful empty details.
+
+Source selection belongs to consumers: Stryd requires application UUID
+`18fb2cf0-1a4b-430d-ad66-988c847421f4`, developer field 0, validated watt units,
+and continuous coverage of at least 80%; neither a field name nor native power
+proves Stryd. The decoder preserves sparse data rather than claiming coverage.
+The requested ID labels the authenticated download; FIT does not independently
+prove Garmin's numeric activity ID. Consumers must retain summary/date checks.
 
 Profile uses `/userprofile-service/userprofile/settings`; daily summary uses
 `/usersummary-service/usersummary/daily?calendarDate=...`. Sleep is fetched from

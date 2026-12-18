@@ -54,6 +54,114 @@ class FitTests(unittest.TestCase):
         defaults = [u32(2, 1000000000), u32(8, 1000), u32(9, 100), u16(13, 1000)]
         return [f for f in defaults if f[0] not in {v[0] for v in fields}] + list(fields)
 
+    def test_record_native_power_and_utc_milliseconds(self):
+        details = self.decode([(20, [u32(253, 1000000000), u16(7, 250)]),
+                               (20, [u32(253, 1000000001), u16(7, 0)])])['details']
+        self.assertEqual(details, {
+            'activityId': 123,
+            'metricDescriptors': [
+                {'key': 'directTimestamp', 'metricsIndex': 0, 'unit': {'key': 'ms'}},
+                {'key': 'directPower', 'metricsIndex': 1, 'unit': {'key': 'watt'}},
+            ],
+            'activityDetailMetrics': [{'metrics': [1631065600000, 250]},
+                                      {'metrics': [1631065601000, 0]}],
+        })
+
+    def test_developer_record_power_has_canonical_identity_not_native_or_spoofed_alias(self):
+        app = bytes.fromhex('18fb2cf01a4b430dad66988c847421f4')
+        messages = [
+            (207, [u8(3, 0), (1, 0x0D, app)]),
+            (206, [u8(0, 0), u8(1, 0), u8(2, 0x84),
+                   (3, 0x07, b'directPower\x00'), (8, 0x07, b'Watts\x00'),
+                   u8(6, 2), (7, 0x01, struct.pack('<b', 5)), u16(14, 20), u8(15, 7)]),
+            (20, [u32(253, 1000000000)], [(0, 0, struct.pack('<H', 510))]),
+        ]
+        details = self.decode(messages)['details']
+        self.assertEqual(len(details['metricDescriptors']), 2)
+        self.assertEqual(details['metricDescriptors'][1], {
+            'key': 'connectIQDeveloperField-0-0', 'metricsIndex': 1, 'unit': {'key': 'watt'},
+            'applicationId': '18fb2cf0-1a4b-430d-ad66-988c847421f4',
+            'developerDataIndex': 0, 'developerFieldNumber': 0,
+            'fieldName': 'directPower',
+        })
+        self.assertEqual(details['activityDetailMetrics'], [{'metrics': [1631065600000, 250]}])
+
+    def test_no_records_never_invents_samples_from_lap_power(self):
+        result = self.decode([(19, [u16(19, 250), u16(20, 400)])])
+        self.assertEqual(result['splits']['lapDTOs'][0]['averagePower'], 250)
+        self.assertEqual(result['splits']['lapDTOs'][0]['maxPower'], 400)
+        self.assertEqual(result['details'], {'activityId': 123, 'metricDescriptors': [],
+                                            'activityDetailMetrics': []})
+
+    def test_developer_record_field_zero_needs_explicit_watt_units(self):
+        for units in (b'', b'percent', b'kW'):
+            with self.subTest(units=units):
+                result = self.decode([
+                    (207, [u8(3, 0), (1, 0x0D, bytes.fromhex('18fb2cf01a4b430dad66988c847421f4'))]),
+                    (206, [u8(0, 0), u8(1, 0), u8(2, 0x84),
+                           (3, 0x07, b'Power\x00'), (8, 0x07, units + b'\x00')]),
+                    (20, [u32(253, 1000000000)], [(0, 0, struct.pack('<H', 250))]),
+                ])['details']
+                self.assertEqual(result['metricDescriptors'], [
+                    {'key': 'directTimestamp', 'metricsIndex': 0, 'unit': {'key': 'ms'}}])
+                self.assertEqual(result['activityDetailMetrics'], [{'metrics': [1631065600000]}])
+
+    def test_records_preserve_gaps_missing_power_and_real_timestamps_only(self):
+        details = self.decode([
+            (20, [u16(7, 999)]),  # no timestamp: cannot become an observation
+            (20, [u32(253, 0xFFFFFFFF), u16(7, 999)]),
+            (20, [u32(253, 1000000000), u16(7, 250)]),
+            (20, [u32(253, 1000000010), u16(7, 0xFFFF)]),
+            (20, [u32(253, 1000000011)]),
+        ])['details']
+        self.assertEqual(details['activityDetailMetrics'], [
+            {'metrics': [1631065600000, 250]}, {'metrics': [1631065610000, None]},
+            {'metrics': [1631065611000, None]}])
+        empty = self.decode([(20, [u16(7, 999)])])['details']
+        self.assertEqual(empty, {'activityId': 123, 'metricDescriptors': [], 'activityDetailMetrics': []})
+
+    def test_developer_record_identity_units_and_sparse_coverage_remain_source_local(self):
+        stryd = bytes.fromhex('18fb2cf01a4b430dad66988c847421f4')
+        other = bytes(range(16))
+        definitions = []
+        for index, app in [(0, stryd), (1, other)]:
+            definitions += [(207, [u8(3, index), (1, 0x0D, app)])]
+            for number, units in [(0, b'W'), (3, b'percent')]:
+                definitions += [(206, [u8(0, index), u8(1, number), u8(2, 0x84),
+                    (3, 0x07, b'directPower-18fb2cf0-1a4b-430d-ad66-988c847421f4\x00'),
+                    (8, 0x07, units + b'\x00')])]
+        for available in (7, 8):
+            with self.subTest(available=available):
+                records = [(20, [u32(253, 1000000000 + i), u16(7, 300)], [
+                    (0, 0, struct.pack('<H', 200 if i < available else 0xFFFF)),
+                    (3, 0, struct.pack('<H', 80)),
+                    (0, 1, struct.pack('<H', 220)),
+                ]) for i in range(10)]
+                details = self.decode(definitions + records)['details']
+                descriptors = details['metricDescriptors']
+                self.assertEqual([d['key'] for d in descriptors[:2]], ['directTimestamp', 'directPower'])
+                developer = descriptors[2:]
+                self.assertEqual(len(developer), 2)
+                self.assertEqual([d['applicationId'] for d in developer], [
+                    '18fb2cf0-1a4b-430d-ad66-988c847421f4', '00010203-0405-0607-0809-0a0b0c0d0e0f'])
+                self.assertTrue(all(d['developerFieldNumber'] == 0 for d in developer))
+                samples = details['activityDetailMetrics']
+                self.assertEqual(len(samples), 10)
+                self.assertEqual([row['metrics'][1] for row in samples], [300] * 10)
+                self.assertEqual([row['metrics'][2] for row in samples], [200] * available + [None] * (10 - available))
+                self.assertEqual([row['metrics'][3] for row in samples], [220] * 10)
+
+    def test_redeclared_developer_index_without_app_cannot_inherit_stryd_identity(self):
+        messages = [
+            (207, [u8(3, 0), (1, 0x0D, bytes.fromhex('18fb2cf01a4b430dad66988c847421f4'))]),
+            (207, [u8(3, 0)]),
+            (206, [u8(0, 0), u8(1, 0), u8(2, 0x84),
+                   (3, 0x07, b'Power\x00'), (8, 0x07, b'W\x00')]),
+            (20, [u32(253, 1000000000)], [(0, 0, struct.pack('<H', 250))]),
+        ]
+        with self.assertRaisesRegex(ValueError, '^Invalid activity FIT archive$'):
+            self.decode(messages)
+
     def test_required_lap_measurements_cannot_be_missing_or_invalid(self):
         from garmin_cli.fit import decode_activity_fit
         for missing in (2, 8, 9, 13):
@@ -79,7 +187,8 @@ class FitTests(unittest.TestCase):
         self.assertEqual(result, {'splits': {'activityId': 123, 'lapDTOs': [{
             'lapIndex': 1, 'startTimeGMT': '2021-09-08T01:46:40.000Z',
             'distance': 200.0, 'duration': 60.0, 'averageSpeed': 3.333,
-        }]}, 'hrZones': []})
+        }]}, 'hrZones': [], 'details': {'activityId': 123, 'metricDescriptors': [],
+                                      'activityDetailMetrics': []}})
 
     def test_lap_metrics_preserve_units_and_enhanced_speed_precedence(self):
         lap = self.decode([(19, [u8(25, 1), u8(15, 140), u8(16, 170),
